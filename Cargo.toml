@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "tinyscram"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Minimal, sync SCRAM-SHA-256 (RFC 5802 / RFC 7677) state machine for server and client roles, with channel-binding-aware GS2 parsing."
+repository = "https://github.com/tunnelworks/tinyscram"
+authors = ["Tunnelworks Inc."]
+keywords = ["scram", "sasl", "authentication", "rfc5802", "rfc7677"]
+categories = ["authentication", "cryptography"]
+readme = "README.md"
+rust-version = "1.85"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rand = "0.9"
+sha2 = "0.10"
+subtle = "2"
