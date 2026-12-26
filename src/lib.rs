@@ -20,6 +20,8 @@ mod error;
 mod gs2;
 mod messages;
 mod server;
+#[cfg(test)]
+mod tests;
 
 pub use client::{ClientSession, peek_authcid};
 pub use credential::Credential;

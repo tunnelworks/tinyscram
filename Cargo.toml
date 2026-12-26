@@ -15,8 +15,8 @@ rust-version = "1.85"
 
 [dependencies]
 base64 = "0.22"
+getrandom = "0.4"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-rand = "0.9"
 sha2 = "0.10"
 subtle = "2"

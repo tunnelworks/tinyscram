@@ -1,5 +1,7 @@
 //! SCRAM-SHA-256 crypto primitives.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac_array;
 use sha2::{Digest, Sha256};
@@ -22,6 +24,12 @@ pub(crate) fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
         out[i] = a[i] ^ b[i];
     }
     out
+}
+
+pub(crate) fn random_nonce() -> String {
+    let mut bytes = [0u8; 18];
+    getrandom::fill(&mut bytes).expect("the operating system supplies random bytes");
+    B64.encode(bytes)
 }
 
 /// All three keys SCRAM-SHA-256 derives from a plaintext password (RFC 5802 §3).
