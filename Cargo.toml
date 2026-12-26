@@ -2,7 +2,7 @@
 
 [package]
 name = "tinyscram"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Minimal, sync SCRAM-SHA-256 (RFC 5802 / RFC 7677) state machine for server and client roles, with channel-binding-aware GS2 parsing."

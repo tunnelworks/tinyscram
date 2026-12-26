@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- Each session draws its nonce from the operating system when you construct it, through `getrandom` instead of `rand`.
+  Sessions that two processes construct after a fork no longer share a nonce.
+- `ClientSession::client_first` returns the same message on every call. A second call used to return an empty one.
+
 ## 0.1.0
 
 Initial release.
