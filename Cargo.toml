@@ -2,10 +2,10 @@
 
 [package]
 name = "tinyscram"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Minimal, sync SCRAM-SHA-256 (RFC 5802 / RFC 7677) state machine for server and client roles, with channel-binding-aware GS2 parsing."
+description = "Minimal, sync SCRAM-SHA-256 (RFC 5802 / RFC 7677) state machine for server and client roles."
 repository = "https://github.com/tunnelworks/tinyscram"
 authors = ["Tunnelworks Inc."]
 keywords = ["scram", "sasl", "authentication", "rfc5802", "rfc7677"]
