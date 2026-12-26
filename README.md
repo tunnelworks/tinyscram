@@ -13,7 +13,9 @@ plaintext password ever held.
 use tinyscram::{Credential, ServerSession, peek_authcid};
 
 let authcid = peek_authcid(client_first_bytes)?;
-let credential: Credential = lookup_credential(authcid).await?;
+let credential = lookup_credential(&authcid)
+    .await?
+    .unwrap_or_else(|| Credential::mock(&authcid, &secret, 4096));
 
 let mut session = ServerSession::new(credential);
 let server_first = session.handle_client_first(client_first_bytes)?;
@@ -21,6 +23,11 @@ let server_first = session.handle_client_first(client_first_bytes)?;
 let server_final = session.handle_client_final(client_final_bytes)?;
 // send server_final, authentication complete
 ```
+
+`peek_authcid` prepares the user name with SASLprep ([RFC 4013]). Store your user names as `crypto::saslprep` returns
+them, so that the lookup finds them.
+
+`Credential::mock` hides which users exist, under the conditions that its documentation lists.
 
 ## Client
 
@@ -35,6 +42,9 @@ let client_final = session.handle_server_first(server_first_bytes)?;
 session.handle_server_final(server_final_bytes)?;
 ```
 
+The client refuses an iteration count outside `4096..=1_000_000`. `ClientSession::accept_iterations` sets another
+range, for example for a server with a lower count.
+
 ## Credential provisioning
 
 ```rust
@@ -47,13 +57,12 @@ let keys = DerivedKeys::from_password("user-password", &salt, 4096);
 
 ## Channel binding
 
-The GS2 parser recognises `n` / `y` / `p=<type>`, but `ServerSession` currently rejects `p=`
-(non-PLUS only). The `Gs2Header` API is exposed so SCRAM-SHA-256-PLUS can be added without
-breaking changes.
+The crate does not support SCRAM-SHA-256-PLUS: `ServerSession` rejects a request for channel binding (`p=<type>`).
 
 ## License
 
 Apache-2.0.
 
+[RFC 4013]: https://www.rfc-editor.org/rfc/rfc4013
 [RFC 5802]: https://www.rfc-editor.org/rfc/rfc5802
 [RFC 7677]: https://www.rfc-editor.org/rfc/rfc7677

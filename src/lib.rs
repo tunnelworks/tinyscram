@@ -9,15 +9,12 @@
 //! credential lookup (when the username comes from the SCRAM `client-first`):
 //! [`peek_authcid`].
 //!
-//! Channel binding (`SCRAM-SHA-256-PLUS`) is rejected by the current
-//! `ServerSession`; the [`Gs2Header`] / [`Gs2CbindFlag`] API surface leaves
-//! room to add it without breaking changes.
+//! `ServerSession` rejects channel binding (`SCRAM-SHA-256-PLUS`).
 
 mod client;
 mod credential;
 pub mod crypto;
 mod error;
-mod gs2;
 mod messages;
 mod server;
 #[cfg(test)]
@@ -26,5 +23,4 @@ mod tests;
 pub use client::{ClientSession, peek_authcid};
 pub use credential::Credential;
 pub use error::{Error, Result};
-pub use gs2::{Gs2CbindFlag, Gs2Header};
 pub use server::ServerSession;

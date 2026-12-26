@@ -1,6 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 
-use crate::crypto::DerivedKeys;
+use crate::Error::*;
+use crate::crypto::{DerivedKeys, saslprep};
 use crate::{ClientSession, Credential, Error, ServerSession, peek_authcid};
 
 fn credential(password: &str, salt: &[u8], iterations: u32) -> Credential {
@@ -11,6 +12,14 @@ fn credential(password: &str, salt: &[u8], iterations: u32) -> Credential {
         stored_key: keys.stored_key,
         server_key: keys.server_key,
     }
+}
+
+fn client() -> ClientSession {
+    ClientSession::with_nonce("user", b"pw", "abc").accept_iterations(1..=9)
+}
+
+fn server() -> ServerSession {
+    ServerSession::with_nonce(credential("pw", b"salt", 1), "def")
 }
 
 #[test]
@@ -47,7 +56,7 @@ fn both_roles_reproduce_rfc_7677() {
 
 #[test]
 fn client_first_is_repeatable() {
-    let mut client = ClientSession::new("alice", "pw");
+    let mut client = client();
     assert_eq!(client.client_first(), client.client_first());
 }
 
@@ -61,189 +70,239 @@ fn every_session_draws_its_own_nonce() {
 }
 
 #[test]
-fn round_trip_with_wrong_password_fails() {
-    let mut client = ClientSession::new("alice", "the-WRONG-one");
-    let mut server = ServerSession::new(credential("the-right-one", b"some-salt-bytes", 4096));
-
-    let c1 = client.client_first();
-    let s1 = server.handle_client_first(&c1).unwrap();
-    let c2 = client.handle_server_first(&s1).unwrap();
-    assert_eq!(server.handle_client_final(&c2), Err(Error::InvalidProof));
+fn saslprep_prepares_or_keeps_the_input() {
+    // It drops the soft hyphen and makes the Ogham space a plain one.
+    assert_eq!(saslprep("I\u{ad}\u{1680}X"), "I X");
+    // A prohibited character, nothing left, and an unassigned character.
+    for refused in ["\u{aa}\u{7}", "\u{ad}", "\u{aa}\u{32ff}"] {
+        assert_eq!(saslprep(refused), refused);
+    }
 }
 
 #[test]
-fn peek_authcid_no_authzid() {
-    assert_eq!(peek_authcid(b"n,,n=user,r=nonce").unwrap(), "user");
+fn from_password_prepares_text_and_keeps_other_bytes() {
+    let stored_key = |password: &[u8]| DerivedKeys::from_password(password, b"salt", 1).stored_key;
+    assert_eq!(stored_key("\u{2168}".as_bytes()), stored_key(b"IX"));
+    assert_ne!(stored_key(b"\xfe"), stored_key(b"\xff"));
 }
 
 #[test]
-fn peek_authcid_with_authzid() {
-    assert_eq!(peek_authcid(b"y,a=admin,n=alice,r=nonce").unwrap(), "alice");
+fn both_roles_prepare_the_unescaped_user_name() {
+    // SASLprep turns the full-width equals sign into `=`, and `=2C` looks like an escape.
+    let name = "\u{ff1d}2C";
+    let client_first = ClientSession::with_nonce(name, "pw", "abc").client_first();
+    assert_eq!(client_first, b"n,,n==3D2C,r=abc");
+    let client_first = format!("n,,n={name},r=abc");
+    assert_eq!(peek_authcid(client_first.as_bytes()), Ok("=2C".into()));
 }
 
 #[test]
-fn peek_authcid_rejects_garbage() {
-    assert!(peek_authcid(b"not a SCRAM message").is_err());
-}
-
-#[test]
-fn server_rejects_authzid_identity_switching() {
-    let mut server = ServerSession::new(credential("pw", b"salt", 1));
-    // GS2 header with authzid = "admin" — client asking to be authorized as someone other
-    // than the authenticated identity.
-    let result = server.handle_client_first(b"n,a=admin,n=alice,r=cnonce");
-    assert_eq!(result, Err(Error::AuthzidNotSupported));
-}
-
-#[test]
-fn server_rejects_channel_binding_request() {
-    let mut server = ServerSession::new(credential("pw", b"salt", 1));
-    let result = server.handle_client_first(b"p=tls-server-end-point,,n=alice,r=cnonce");
-    assert_eq!(result, Err(Error::ChannelBindingNotSupported));
-}
-
-#[test]
-fn server_rejects_out_of_order_calls() {
-    let mut server = ServerSession::new(credential("pw", b"salt", 1));
-    // client-final before client-first is out of order.
+fn mock_derives_the_salt_and_zeroes_the_keys() {
+    let mock = Credential::mock("user", &[7; 32], 4096);
+    assert_eq!(B64.encode(&mock.salt), "HtbIxVX43iA2HnxEOhmXiw==");
     assert_eq!(
-        server.handle_client_final(b"c=biws,r=nonce,p=AAAA="),
-        Err(Error::OutOfOrder)
+        (mock.iterations, mock.stored_key, mock.server_key),
+        (4096, [0; 32], [0; 32])
     );
 }
 
 #[test]
-fn client_rejects_zero_iterations_without_panic() {
-    // A forged server-first with `i=0` would crash the underlying PBKDF2 implementation
-    // if it ever reached it; the guard converts that into an `InvalidIterations` error.
-    let mut client = ClientSession::new("alice", "pw");
-    let c1 = client.client_first();
-    let c1_str = std::str::from_utf8(&c1).unwrap();
-    let client_nonce = &c1_str[c1_str.find("r=").unwrap() + 2..];
-    let server_first = format!("r={client_nonce}srv,s=YW55c2FsdA==,i=0");
+fn a_flipped_bit_fails_the_exchange() {
+    let exchange = |flipped| -> Result<usize, Error> {
+        let (mut client, mut server) = (client(), server());
+        let mut bits = 0;
+        let mut send = |mut message: Vec<u8>| {
+            for byte in &mut message {
+                for bit in 0..8 {
+                    if flipped == Some(bits) {
+                        *byte ^= 1 << bit;
+                    }
+                    bits += 1;
+                }
+            }
+            message
+        };
+        let client_first = send(client.client_first());
+        let server_first = send(server.handle_client_first(&client_first)?);
+        let client_final = send(client.handle_server_first(&server_first)?);
+        let server_final = send(server.handle_client_final(&client_final)?);
+        client.handle_server_final(&server_final)?;
+        Ok(bits)
+    };
+
+    for bit in 0..exchange(None).unwrap() {
+        assert!(exchange(Some(bit)).is_err(), "bit {bit}");
+    }
+}
+
+#[test]
+fn server_takes_only_a_valid_client_first() {
+    let longest = format!("{:a<1024}", "n,,n=user,r=abc,x=");
+    let too_long = format!("{longest}a");
+    for (message, result) in [
+        ("", Err(Malformed)),
+        ("z,,n=user,r=abc", Err(Malformed)),
+        ("nn,,n=user,r=abc", Err(Malformed)),
+        (
+            "p=tls-unique,,n=user,r=abc",
+            Err(ChannelBindingNotSupported),
+        ),
+        ("n,a=admin,n=user,r=abc", Err(AuthzidNotSupported)),
+        ("y,a=user,n=user,r=abc", Ok("user".into())),
+        ("n,,m=x,n=user,r=abc", Err(MissingAttribute('n'))),
+        ("n,,r=abc,n=user", Err(MissingAttribute('n'))),
+        ("n,,n=user,r=abc,m=x", Err(Malformed)),
+        ("n,,n=user,r=abc,r=abc", Err(Malformed)),
+        ("n,,n=user,r=abc,", Err(Malformed)),
+        ("n,,n=user,r=abc,x=", Err(Malformed)),
+        ("n,,n=user,r=abc,xyz", Err(Malformed)),
+        ("n,,n=user,r=abc,1=x", Err(Malformed)),
+        ("n,,n=user,r=", Err(Malformed)),
+        ("n,,n=user,r=a c", Err(Malformed)),
+        ("n,,n=user,r=a\u{7f}c", Err(Malformed)),
+        ("n,,n=us\0er,r=abc", Err(Malformed)),
+        (&longest, Ok("user".into())),
+        (&too_long, Err(InvalidLength)),
+    ] {
+        let mut server = server();
+        let data = message.as_bytes();
+        assert_eq!(peek_authcid(data), result, "{message:?}");
+        assert_eq!(server.handle_client_first(data).err(), result.err());
+        assert_eq!(server.handle_client_first(data), Err(OutOfOrder));
+    }
+}
+
+#[test]
+fn escaping_keeps_every_name() {
+    for (name, sent) in [("", ""), ("a=b,c", "a=3Db=2Cc"), ("=2C", "=3D2C")] {
+        let client_first = ClientSession::with_nonce(name, "pw", "abc").client_first();
+        assert_eq!(client_first, format!("n,,n={sent},r=abc").as_bytes());
+        assert_eq!(peek_authcid(&client_first).unwrap(), name);
+    }
+}
+
+#[test]
+fn only_peek_authcid_refuses_an_invalid_escape() {
+    for name in ["a=b", "a=2cb", "a="] {
+        let client_first = format!("n,,n={name},r=abc").into_bytes();
+        assert_eq!(peek_authcid(&client_first), Err(Malformed), "{name}");
+        server().handle_client_first(&client_first).unwrap();
+    }
+}
+
+#[test]
+fn server_takes_the_echo_of_an_authzid() {
+    let mut server = server();
+    let client_first = b"n,a=user,n=user,r=abc";
+    server.handle_client_first(client_first).unwrap();
+    let client_final = format!("c=bixhPXVzZXIs,r=abcdef,p={}", B64.encode([0; 32]));
+    let result = server.handle_client_final(client_final.as_bytes());
+    assert_eq!(result, Err(InvalidProof));
+}
+
+#[test]
+fn client_rejects_an_invalid_server_first() {
+    for (message, error) in [
+        ("r=abcd,s=c2FsdA==,i=1,i=1", Malformed),
+        ("r=abc,s=c2FsdA==,i=1", NonceMismatch),
+        ("r=abdd,s=c2FsdA==,i=1", NonceMismatch),
+        ("r=abc d,s=c2FsdA==,i=1", NonceMismatch),
+        ("r=abcd,s=c2FsdA,i=1", InvalidBase64),
+        ("e=other-error", ServerError("other-error".into())),
+        (&"a".repeat(1025), InvalidLength),
+    ] {
+        let mut client = client();
+        let data = message.as_bytes();
+        assert_eq!(client.handle_server_first(data), Err(error), "{message}");
+        assert_eq!(client.handle_server_first(data), Err(OutOfOrder));
+    }
+}
+
+#[test]
+fn server_rejects_an_invalid_client_final() {
+    for (message, error) in [
+        ("c=eSws,r=abcdef", MissingAttribute('p')),
+        ("c=biws,r=abcdef,p=Z", ChannelBindingMismatch),
+        ("c=eSws,r=abcxyz,p=Z", NonceMismatch),
+        ("c=eSws,r=abcdef,p=Z,p=Z", Malformed),
+        ("c=eSws,r=abcdef,p=AAAA", InvalidLength),
+        ("c=eSws,r=abcdef,p=A", InvalidBase64),
+        ("c=eSws,r=abcdef,X=y,p=Z", InvalidProof),
+        (&"a".repeat(1025), InvalidLength),
+    ] {
+        let mut server = server();
+        server.handle_client_first(b"y,,n=user,r=abc").unwrap();
+        let data = message.replace('Z', &B64.encode([0; 32])).into_bytes();
+        assert_eq!(server.handle_client_final(&data), Err(error), "{message}");
+        assert_eq!(server.handle_client_final(&data), Err(OutOfOrder));
+    }
+}
+
+#[test]
+fn client_rejects_an_invalid_server_final() {
+    for (message, error) in [
+        ("e=invalid-proof", ServerError("invalid-proof".into())),
+        ("e=other-error,v=Z", MissingAttribute('v')),
+        ("v=Z,e=other-error", Malformed),
+        ("v=Z,v=Z", Malformed),
+        ("v=Z", InvalidServerSignature),
+        ("v=", InvalidServerSignature),
+        (&"a".repeat(1025), InvalidLength),
+    ] {
+        let mut client = client();
+        client
+            .handle_server_first(b"r=abcd,s=c2FsdA==,i=1,x=y")
+            .unwrap();
+        let data = message.replace('Z', &B64.encode([0; 32])).into_bytes();
+        assert_eq!(client.handle_server_final(&data), Err(error), "{message}");
+        assert_eq!(client.handle_server_final(&data), Err(OutOfOrder));
+    }
+}
+
+#[test]
+fn a_server_error_prints_on_one_line() {
+    let error = ServerError("a\nb".into());
+    assert_eq!(error.to_string(), r#"server error: "a\nb""#);
+}
+
+#[test]
+fn a_credential_prints_its_iterations_alone() {
+    let credential = credential("pw", b"salt", 1);
     assert_eq!(
-        client.handle_server_first(server_first.as_bytes()),
-        Err(Error::InvalidIterations)
+        format!("{credential:?}"),
+        "Credential { iterations: 1, .. }"
     );
 }
 
 #[test]
-fn client_rejects_server_nonce_contributing_no_entropy() {
-    // A malicious server that echoes back exactly the client nonce contributes zero
-    // entropy — RFC 5802 §5.1 requires the combined nonce to be the client nonce
-    // *followed by* server-generated bytes, not just equal to it.
-    let mut client = ClientSession::new("alice", "pw");
-    let c1 = client.client_first();
-    let c1_str = std::str::from_utf8(&c1).unwrap();
-    let client_nonce = &c1_str[c1_str.find("r=").unwrap() + 2..];
-    let server_first = format!("r={client_nonce},s=YW55c2FsdA==,i=4096");
-    assert_eq!(
-        client.handle_server_first(server_first.as_bytes()),
-        Err(Error::NonceMismatch)
-    );
+fn server_rejects_invalid_credential_before_reading_the_message() {
+    for (salt, iterations) in [("salt", 0), ("s", 1)] {
+        let mut server = ServerSession::new(credential("pw", salt.as_bytes(), iterations));
+        assert_eq!(server.handle_client_first(b""), Err(InvalidCredential));
+    }
 }
 
 #[test]
-fn client_rejects_iterations_below_rfc7677_minimum() {
-    // RFC 7677 §4 mandates at least 4096 iterations. An active MITM that rewrites `i=` to a
-    // small value would harvest a proof computed against a cheap PBKDF2; the client must
-    // refuse rather than help the attacker shrink the offline-attack cost.
-    let mut client = ClientSession::new("alice", "pw");
-    let c1 = client.client_first();
-    let c1_str = std::str::from_utf8(&c1).unwrap();
-    let client_nonce = &c1_str[c1_str.find("r=").unwrap() + 2..];
-    let server_first = format!("r={client_nonce}srv,s=YW55c2FsdA==,i=4095");
-    assert_eq!(
-        client.handle_server_first(server_first.as_bytes()),
-        Err(Error::InvalidIterations)
-    );
+fn client_rejects_invalid_iterations() {
+    // The last count hangs a client that checks the range after PBKDF2.
+    for iterations in ["", "+4096", "04096", "4095", "1000001", "4294967295"] {
+        let mut client = ClientSession::with_nonce("user", "pw", "abc");
+        let server_first = format!("r=abcdef,s=c2FsdA==,i={iterations}");
+        assert_eq!(
+            client.handle_server_first(server_first.as_bytes()),
+            Err(InvalidIterations),
+            "i={iterations}"
+        );
+    }
 }
 
 #[test]
-fn client_rejects_unparseable_iterations() {
-    let mut client = ClientSession::new("alice", "pw");
-    let c1 = client.client_first();
-    let c1_str = std::str::from_utf8(&c1).unwrap();
-    let nonce_start = c1_str.find("r=").unwrap() + 2;
-    let client_nonce = &c1_str[nonce_start..];
-    let server_first = format!("r={client_nonce}srv,s=YW55c2FsdA==,i=notanumber");
-    assert_eq!(
-        client.handle_server_first(server_first.as_bytes()),
-        Err(Error::InvalidIterations)
-    );
-}
-
-#[test]
-fn server_rejects_nonce_mismatch() {
-    let mut server = ServerSession::new(credential("pw", b"salt", 1));
-    let _ = server
-        .handle_client_first(b"n,,n=alice,r=clientnonce")
+fn accept_iterations_replaces_the_default_range() {
+    client()
+        .handle_server_first(b"r=abcdef,s=c2FsdA==,i=9")
         .unwrap();
-    let bogus = b"c=biws,r=totallydifferent,p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    assert_eq!(server.handle_client_final(bogus), Err(Error::NonceMismatch));
-}
-
-#[test]
-fn server_rejects_wrong_length_proof() {
-    // Proof base64 decodes to fewer than 32 bytes → InvalidLength rather than InvalidProof.
-    let mut server = ServerSession::new(credential("pw", b"salt", 1));
-    let s1 = server
-        .handle_client_first(b"n,,n=alice,r=clientnonce")
-        .unwrap();
-    let s1_str = std::str::from_utf8(&s1).unwrap();
-    let combined_nonce_start = s1_str.find("r=").unwrap() + 2;
-    let combined_nonce_end =
-        s1_str[combined_nonce_start..].find(',').unwrap() + combined_nonce_start;
-    let combined_nonce = &s1_str[combined_nonce_start..combined_nonce_end];
-    let short_proof = B64.encode([0u8; 16]); // 16 bytes ≠ 32
-    let cf = format!("c=biws,r={combined_nonce},p={short_proof}");
     assert_eq!(
-        server.handle_client_final(cf.as_bytes()),
-        Err(Error::InvalidLength)
+        client().handle_server_first(b"r=abcdef,s=c2FsdA==,i=10"),
+        Err(InvalidIterations)
     );
-}
-
-#[test]
-fn server_rejects_channel_binding_mismatch() {
-    // Client first declares `n,,` (encoded as `c=biws`) but client-final echoes a
-    // different value — MITM downgrade attempt.
-    let mut server = ServerSession::new(credential("pw", b"salt", 1));
-    let s1 = server
-        .handle_client_first(b"n,,n=alice,r=clientnonce")
-        .unwrap();
-    let s1_str = std::str::from_utf8(&s1).unwrap();
-    let nonce_start = s1_str.find("r=").unwrap() + 2;
-    let nonce_end = s1_str[nonce_start..].find(',').unwrap() + nonce_start;
-    let combined_nonce = &s1_str[nonce_start..nonce_end];
-    let wrong_cb = B64.encode(b"y,,"); // claims `y,,` but `n,,` is what server saw
-    let proof = B64.encode([0u8; 32]);
-    let cf = format!("c={wrong_cb},r={combined_nonce},p={proof}");
-    assert_eq!(
-        server.handle_client_final(cf.as_bytes()),
-        Err(Error::ChannelBindingMismatch)
-    );
-}
-
-#[test]
-fn client_rejects_invalid_server_signature() {
-    // Active impersonation: an attacker who didn't know the password can't forge a
-    // matching `v=` server signature. The client must refuse.
-    let mut client = ClientSession::new("alice", "right");
-    let mut server = ServerSession::new(credential("right", b"salt", 4096));
-    let c1 = client.client_first();
-    let s1 = server.handle_client_first(&c1).unwrap();
-    let c2 = client.handle_server_first(&s1).unwrap();
-    let _real_s2 = server.handle_client_final(&c2).unwrap();
-    // Forged server-final with a junk signature.
-    let bogus = format!("v={}", B64.encode([0u8; 32]));
-    assert_eq!(
-        client.handle_server_final(bogus.as_bytes()),
-        Err(Error::InvalidServerSignature)
-    );
-}
-
-#[test]
-fn client_rejects_out_of_order_calls() {
-    let mut client = ClientSession::new("alice", "pw");
-    assert_eq!(client.handle_server_final(b"v=zzz"), Err(Error::OutOfOrder));
 }
